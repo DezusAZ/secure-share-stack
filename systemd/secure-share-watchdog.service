@@ -1,0 +1,10 @@
+[Unit]
+Description=secure-share — auto-heal the stack if containers or the proxy go down
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=@@SS_ROOT@@/watchdog.sh
+# Healing is idempotent; never let a failed run wedge the timer.
+SuccessExitStatus=0 1

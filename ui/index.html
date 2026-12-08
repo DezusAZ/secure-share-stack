@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<title>Shared Files</title>
+<style>
+  :root{
+    --bg:#f7f7f8; --panel:#fff; --ink:#16181d; --muted:#6b7280; --line:#e5e7eb;
+    --accent:#2563eb; --new:#0f7b3d; --newbg:#dcfce7;
+  }
+  @media (prefers-color-scheme: dark){
+    :root{ --bg:#0f1115; --panel:#171a21; --ink:#e8eaed; --muted:#9aa1ad; --line:#272b34;
+           --accent:#7aa2ff; --new:#7ee2a8; --newbg:#12351f; }
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--ink);
+       font:15px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,Helvetica,Arial,sans-serif}
+  .wrap{max-width:1000px;margin:0 auto;padding:28px 18px 60px}
+  header{display:flex;flex-wrap:wrap;gap:12px;align-items:baseline;justify-content:space-between;margin-bottom:6px}
+  h1{font-size:22px;margin:0;letter-spacing:-.01em}
+  .sub{color:var(--muted);font-size:13px}
+  .bar{display:flex;gap:10px;margin:18px 0 12px;flex-wrap:wrap}
+  input[type=search]{flex:1;min-width:200px;padding:9px 12px;border:1px solid var(--line);
+       border-radius:8px;background:var(--panel);color:var(--ink);font-size:14px}
+  input[type=search]:focus{outline:2px solid var(--accent);outline-offset:-1px}
+  nav{font-size:14px;color:var(--muted);margin-bottom:10px;word-break:break-word}
+  nav a{color:var(--accent);text-decoration:none}
+  nav a:hover{text-decoration:underline}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+  table{width:100%;border-collapse:collapse}
+  th,td{text-align:left;padding:10px 14px;border-bottom:1px solid var(--line);vertical-align:middle}
+  th{font-size:12px;text-transform:uppercase;letter-spacing:.04em;color:var(--muted);
+     cursor:pointer;user-select:none;white-space:nowrap;background:transparent}
+  th:hover{color:var(--ink)}
+  tr:last-child td{border-bottom:none}
+  tbody tr:hover{background:color-mix(in srgb, var(--accent) 7%, transparent)}
+  td.name a{color:var(--ink);text-decoration:none;display:inline-flex;gap:9px;align-items:center;word-break:break-word}
+  td.name a:hover{color:var(--accent)}
+  .ico{opacity:.65;flex:none}
+  td.size,td.date{color:var(--muted);font-size:13px;white-space:nowrap}
+  .tag{display:inline-block;margin-left:8px;padding:1px 7px;border-radius:99px;
+       background:var(--newbg);color:var(--new);font-size:11px;font-weight:600;letter-spacing:.02em}
+  .empty,.err{padding:34px 16px;text-align:center;color:var(--muted)}
+  .err{color:#b91c1c}
+  footer{margin-top:22px;color:var(--muted);font-size:12.5px}
+  .bulk{margin-top:10px}
+  .bulk code{display:block;margin-top:6px;padding:9px 11px;background:var(--panel);
+       border:1px solid var(--line);border-radius:8px;color:var(--ink);
+       font:12.5px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+       overflow-x:auto;white-space:pre;user-select:all}
+  @media (max-width:620px){ td.size{display:none} th.size{display:none} }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1 id="title">Shared Files</h1>
+    <div class="sub" id="count"></div>
+  </header>
+  <nav id="crumbs"></nav>
+  <div class="bar"><input type="search" id="q" placeholder="Filter by name…" autocomplete="off"></div>
+  <div class="panel">
+    <table>
+      <thead><tr>
+        <th data-k="name">Name</th>
+        <th data-k="size" class="size">Size</th>
+        <th data-k="date">Date</th>
+      </tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+    <div class="empty" id="msg" hidden></div>
+  </div>
+  <footer>
+    Newest first by default — click a column to re-sort. Downloads resume if interrupted.
+    <div class="bulk">Big download? This resumes if it gets interrupted:
+      <code id="wget"></code>
+    </div>
+  </footer>
+</div>
+<script>
+(function(){
+  var rows=document.getElementById('rows'), msg=document.getElementById('msg'),
+      crumbs=document.getElementById('crumbs'), q=document.getElementById('q'),
+      countEl=document.getElementById('count');
+  var sortKey='date', sortDir=-1, items=[], path='';
+
+  function enc(p){ return p.split('/').filter(Boolean).map(encodeURIComponent).join('/'); }
+  function human(n){
+    if(n===undefined||n===null) return '';
+    var u=['B','KB','MB','GB','TB'], i=0; n=Number(n);
+    while(n>=1024&&i<u.length-1){ n/=1024; i++; }
+    return (i===0? n : n.toFixed(n<10?1:0))+' '+u[i];
+  }
+  function when(d){
+    if(!d||isNaN(d)) return '';
+    return d.toLocaleDateString(undefined,{year:'numeric',month:'short',day:'numeric'});
+  }
+  function isNew(d){ return d && (Date.now()-d.getTime()) < 7*864e5; }
+
+  function render(){
+    var f=q.value.trim().toLowerCase();
+    var list=items.filter(function(x){ return !f || x.name.toLowerCase().indexOf(f)>=0; });
+    list.sort(function(a,b){
+      if(a.dir!==b.dir) return a.dir? -1: 1;           // folders always on top
+      var r;
+      if(sortKey==='name') r=a.name.localeCompare(b.name,undefined,{numeric:true,sensitivity:'base'});
+      else if(sortKey==='size') r=(a.size||0)-(b.size||0);
+      else r=(a.date?a.date.getTime():0)-(b.date?b.date.getTime():0);
+      return r*sortDir;
+    });
+    rows.innerHTML='';
+    list.forEach(function(x){
+      var tr=document.createElement('tr');
+      var td=document.createElement('td'); td.className='name';
+      var a=document.createElement('a');
+      a.innerHTML='<span class="ico">'+(x.dir?'📁':'📄')+'</span>';
+      var span=document.createElement('span'); span.textContent=x.name; a.appendChild(span);
+      if(x.dir){ a.href='#/'+enc(path? path+'/'+x.name : x.name); }
+      else { a.href='_dl/'+enc(path? path+'/'+x.name : x.name); a.setAttribute('download',''); }
+      td.appendChild(a);
+      if(!x.dir && isNew(x.date)){ var t=document.createElement('span'); t.className='tag'; t.textContent='NEW'; td.appendChild(t); }
+      tr.appendChild(td);
+      var ts=document.createElement('td'); ts.className='size'; ts.textContent=x.dir?'—':human(x.size); tr.appendChild(ts);
+      var tdt=document.createElement('td'); tdt.className='date'; tdt.textContent=when(x.date); tr.appendChild(tdt);
+      rows.appendChild(tr);
+    });
+    var nf=items.filter(function(x){return !x.dir;}).length,
+        nd=items.length-nf;
+    countEl.textContent = nd+' folder'+(nd===1?'':'s')+' · '+nf+' file'+(nf===1?'':'s');
+    msg.hidden = list.length>0;
+    if(!list.length){ msg.className='empty'; msg.textContent = items.length? 'Nothing matches that filter.' : 'This folder is empty.'; }
+  }
+
+  function drawCrumbs(){
+    crumbs.innerHTML='';
+    var parts=path.split('/').filter(Boolean), acc='';
+    var root=document.createElement('a'); root.href='#/'; root.textContent='All files'; crumbs.appendChild(root);
+    parts.forEach(function(p,i){
+      acc += (acc?'/':'')+p;
+      crumbs.appendChild(document.createTextNode('  /  '));
+      if(i===parts.length-1){ var s=document.createElement('span'); s.textContent=p; crumbs.appendChild(s); }
+      else { var a=document.createElement('a'); a.href='#/'+enc(acc); a.textContent=p; crumbs.appendChild(a); }
+    });
+    document.getElementById('title').textContent = parts.length? parts[parts.length-1] : 'Shared Files';
+  }
+
+  function load(){
+    path = decodeURIComponent((location.hash||'#/').slice(2)).replace(/^\/+|\/+$/g,'');
+    drawCrumbs();
+    rows.innerHTML=''; msg.hidden=false; msg.className='empty'; msg.textContent='Loading…';
+    fetch('_ls/'+(path? enc(path)+'/' : ''), {cache:'no-store'})
+      .then(function(r){ if(!r.ok) throw new Error(r.status); return r.json(); })
+      .then(function(data){
+        items = data.map(function(e){
+          return { name:e.name, dir:e.type==='directory', size:e.size,
+                   date: e.mtime? new Date(e.mtime) : null };
+        });
+        render();
+      })
+      .catch(function(e){
+        items=[]; rows.innerHTML=''; msg.hidden=false; msg.className='err';
+        msg.textContent='Could not load this folder ('+e.message+').';
+        countEl.textContent='';
+      });
+  }
+
+  document.querySelectorAll('th[data-k]').forEach(function(th){
+    th.addEventListener('click', function(){
+      var k=th.dataset.k;
+      if(sortKey===k) sortDir=-sortDir; else { sortKey=k; sortDir = (k==='name')? 1 : -1; }
+      render();
+    });
+  });
+  var w=document.getElementById('wget');
+  if(w){
+    // One curl line per archive, largest first. Listing every zip matters:
+    // showing only the biggest silently hides the others from anyone who
+    // copies the command instead of reading the table.
+    fetch('_ls/', {cache:'no-store'}).then(function(r){return r.json();}).then(function(d){
+      var zips=(d||[]).filter(function(e){return e.type==='file' && /\.zip$/i.test(e.name);})
+                      .sort(function(a,b){return (b.size||0)-(a.size||0);});
+      var base=location.href.split('#')[0];
+      w.textContent = zips.length
+        ? zips.map(function(z){
+            return 'curl -LOC - "' + base + '_dl/' + encodeURIComponent(z.name) + '"';
+          }).join('\n')
+        : 'wget -r -np -nH -c --cut-dirs=3 ' + base + '_raw/';
+    }).catch(function(){
+      w.textContent = 'wget -r -np -nH -c --cut-dirs=3 ' + location.href.split('#')[0] + '_raw/';
+    });
+  }
+
+  q.addEventListener('input', render);
+  window.addEventListener('hashchange', load);
+  load();
+})();
+</script>
+</body>
+</html>

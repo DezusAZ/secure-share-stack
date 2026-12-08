@@ -1,0 +1,332 @@
+#!/usr/bin/env python3
+"""
+secure-share — share a file that already lives on the host, from the shell.
+
+The web UI at the admin URL does the same thing, but this is what you want when
+the file is already on the server (e.g. something out of a private archive) and you
+don't feel like round-tripping it through a browser.
+
+  secure-share send <path> [<path> ...]   create a share, print the public link
+      --name TEXT        share title            (default: the file name)
+      --expires SPEC     1-hour 1-day 7-days 1-month never   (default: 7-days)
+      --password PW      recipients must type this password
+      --max-views N      link dies after N views
+      --desc TEXT        note shown on the download page
+
+  secure-share inbox                      create an upload link for someone else
+      --expires SPEC     how long shares created through it live (default 7-days)
+      --max-uses N       how many times the link may be used  (default: 1)
+      --max-size BYTES   cap per upload                       (default: 5 GB)
+
+  secure-share list                       list live shares
+  secure-share rm <share-id> [...]        delete shares
+  secure-share status                     show URLs, funnel state, disk usage
+
+Directories are zipped first. Everything is uploaded into the share stack's own
+storage (SS_DATA_DIR) — the container can't see anything else.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+
+PROJECT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ENV_FILE = os.path.join(PROJECT, ".env")
+
+
+def load_env():
+    env = {}
+    try:
+        with open(ENV_FILE) as fh:
+            for line in fh:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    k, v = line.split("=", 1)
+                    env[k.strip()] = v.strip()
+    except FileNotFoundError:
+        die(f"{ENV_FILE} not found — run ./deploy.sh first")
+    for key in ("SS_ADMIN_USERNAME", "SS_ADMIN_PASSWORD", "SS_ADMIN_URL", "SS_PUBLIC_URL",
+                "SS_HOST", "SS_DATA_DIR"):
+        if key not in env:
+            die(f"{key} missing from {ENV_FILE}")
+    return env
+
+
+def die(msg, code=1):
+    print(f"error: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+class Api:
+    def __init__(self, env):
+        self.base = env["SS_ADMIN_URL"].rstrip("/")
+        self.public = env["SS_PUBLIC_URL"].rstrip("/")
+        self.token = None
+        self._sign_in(env["SS_ADMIN_USERNAME"], env["SS_ADMIN_PASSWORD"])
+
+    def _request(self, method, path, body=None, ctype="application/json", raw=False):
+        url = f"{self.base}{path}"
+        data = body
+        if body is not None and ctype == "application/json":
+            data = json.dumps(body).encode()
+        req = urllib.request.Request(url, data=data, method=method)
+        if data is not None:
+            req.add_header("Content-Type", ctype)
+        if self.token:
+            req.add_header("Cookie", f"access_token={self.token}")
+        try:
+            with urllib.request.urlopen(req, timeout=900) as resp:
+                payload = resp.read()
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode(errors="replace")
+            try:
+                detail = json.loads(detail).get("message", detail)
+            except Exception:
+                pass
+            raise RuntimeError(f"{method} {path} -> {e.code}: {detail}") from None
+        except urllib.error.URLError as e:
+            raise RuntimeError(f"cannot reach {url}: {e.reason} (is the stack up?)") from None
+        if raw or not payload:
+            return payload
+        return json.loads(payload)
+
+    def _sign_in(self, username, password):
+        res = self._request("POST", "/api/auth/signIn",
+                            {"username": username, "password": password})
+        if "accessToken" not in res:
+            die("sign-in failed (TOTP enabled? then use the web UI, or clear TOTP)")
+        self.token = res["accessToken"]
+
+    # -- shares -----------------------------------------------------------
+    def config(self):
+        return {c["key"]: c["value"] for c in self._request("GET", "/api/configs")}
+
+    def create_share(self, name, expiration, description, password, max_views):
+        security = {}
+        if password:
+            security["password"] = password
+        if max_views:
+            security["maxViews"] = int(max_views)
+        share_id = self._new_id()
+        return self._request("POST", "/api/shares", {
+            "id": share_id,
+            "name": name[:30],
+            "expiration": expiration,
+            "description": description or "",
+            "recipients": [],
+            "security": security,
+        })
+
+    def _new_id(self):
+        import secrets
+        import string
+        alphabet = string.ascii_lowercase + string.digits
+        for _ in range(10):
+            candidate = "".join(secrets.choice(alphabet) for _ in range(12))
+            if self._request("GET", f"/api/shares/isShareIdAvailable/{candidate}").get("isAvailable"):
+                return candidate
+        die("could not find a free share id")
+
+    def upload(self, share_id, path, chunk_size):
+        name = os.path.basename(path)
+        total = os.path.getsize(path)
+        chunks = max(1, -(-total // chunk_size))
+        file_id = ""
+        sent = 0
+        with open(path, "rb") as fh:
+            for index in range(chunks):
+                blob = fh.read(chunk_size)
+                query = (f"?id={file_id}&name={urllib.parse.quote(name)}"
+                         f"&chunkIndex={index}&totalChunks={chunks}")
+                res = self._request("POST", f"/api/shares/{share_id}/files{query}",
+                                    blob, ctype="application/octet-stream")
+                file_id = res.get("id", file_id)
+                sent += len(blob)
+                pct = sent * 100 // max(total, 1)
+                print(f"\r    {name}: {pct}% ({human(sent)}/{human(total)})",
+                      end="", flush=True)
+        print()
+
+    def complete(self, share_id):
+        return self._request("POST", f"/api/shares/{share_id}/complete")
+
+    def my_shares(self):
+        return self._request("GET", "/api/shares")
+
+    def delete_share(self, share_id):
+        return self._request("DELETE", f"/api/shares/{share_id}")
+
+    def create_reverse_share(self, expiration, max_uses, max_size):
+        return self._request("POST", "/api/reverseShares", {
+            "shareExpiration": expiration,
+            "maxUseCount": int(max_uses),
+            "maxShareSize": str(int(max_size)),
+            "sendEmailNotification": False,
+            "simplified": False,
+            "publicAccess": True,
+        })
+
+
+def human(n):
+    n = float(n)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.1f}{unit}" if unit != "B" else f"{int(n)}B"
+        n /= 1024
+
+
+def zip_dir(path, workdir):
+    base = os.path.basename(os.path.normpath(path))
+    target = os.path.join(workdir, base + ".zip")
+    print(f"    zipping {path} -> {base}.zip")
+    with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED, compresslevel=1,
+                         allowZip64=True) as zf:
+        for root, _dirs, files in os.walk(path):
+            for f in files:
+                full = os.path.join(root, f)
+                zf.write(full, os.path.relpath(full, os.path.dirname(os.path.normpath(path))))
+    return target
+
+
+def cmd_send(api, args):
+    paths = [os.path.abspath(p) for p in args.paths]
+    for p in paths:
+        if not os.path.exists(p):
+            die(f"no such path: {p}")
+
+    chunk_size = int(api.config().get("share.chunkSize", 10000000))
+    name = args.name or os.path.basename(os.path.normpath(paths[0]))
+    if len(paths) > 1 and not args.name:
+        name = f"{os.path.basename(os.path.normpath(paths[0]))} +{len(paths) - 1}"
+
+    share = api.create_share(name, args.expires, args.desc, args.password, args.max_views)
+    share_id = share["id"]
+    print(f"==> share {share_id} created")
+
+    # Zip staging can be large; SS_WORK_DIR lets it live on the same big disk.
+    workdir = tempfile.mkdtemp(prefix="secure-share-", dir=os.environ.get("SS_WORK_DIR") or None)
+    try:
+        for p in paths:
+            upload_path = zip_dir(p, workdir) if os.path.isdir(p) else p
+            api.upload(share_id, upload_path, chunk_size)
+    except Exception:
+        api.delete_share(share_id)
+        print(f"==> upload failed, share {share_id} removed", file=sys.stderr)
+        raise
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+    api.complete(share_id)
+    link = f"{api.public}/s/{share_id}"
+    print()
+    print(f"  link      {link}")
+    print(f"  expires   {args.expires}")
+    if args.password:
+        print(f"  password  {args.password}")
+    if args.max_views:
+        print(f"  max views {args.max_views}")
+    print()
+    print("  (the link only works once Funnel is enabled — ./bin/secure-share status)")
+
+
+def cmd_inbox(api, args):
+    rs = api.create_reverse_share(args.expires, args.max_uses, args.max_size)
+    print(f"  upload link  {api.public}/upload/{rs['token']}")
+    print(f"  usable       {args.max_uses}x, files kept {args.expires}, max {human(int(args.max_size))} per upload")
+
+
+def cmd_list(api, args):
+    shares = api.my_shares()
+    if not shares:
+        print("  (no shares)")
+        return
+    for s in shares:
+        size = sum(int(f.get("size", 0)) for f in s.get("files", []))
+        exp = s.get("expiration", "")
+        exp = "never" if exp.startswith("1970") else exp[:16].replace("T", " ")
+        print(f"  {s['id']:14s} {human(size):>9s}  views={s.get('views',0):<4d} "
+              f"expires={exp:<17s} {s.get('name','')}")
+    print()
+    print(f"  links look like {api.public}/s/<id>")
+
+
+def cmd_rm(api, args):
+    for sid in args.ids:
+        api.delete_share(sid)
+        print(f"  deleted {sid}")
+
+
+def cmd_status(api, args):
+    env = load_env()
+    host = env["SS_HOST"]
+    print(f"  admin  (tailnet) https://{host}:8465/")
+    print(f"  shares (funnel)  {env['SS_PUBLIC_URL']}/s/<id>")
+    if env.get("SS_LIBRARY_PATH"):
+        print(f"  library          {env['SS_PUBLIC_URL']}/library/{env['SS_LIBRARY_PATH']}/")
+    print(f"  manager          https://{host}:8466/   (drag & drop, tailnet only)")
+    ts = shutil.which("tailscale") or "tailscale"
+    try:
+        out = subprocess.run([ts, "funnel", "status"], capture_output=True, text=True, timeout=10).stdout
+        state = "ON — publicly reachable" if "Funnel on" in out or "(Funnel on)" in out else "OFF — links are tailnet-only until enabled"
+    except Exception:
+        state = "unknown"
+    print(f"  funnel           {state}")
+    data = env["SS_DATA_DIR"]
+    usage = subprocess.run(["du", "-sh", data], capture_output=True, text=True).stdout.split()
+    print(f"  storage used     {usage[0] if usage else '?'}  ({data})")
+    print(f"  shares live      {len(api.my_shares())}")
+    lib = env.get("SS_LIBRARY_DIR", "")
+    if lib and os.path.isdir(lib):
+        top = sorted(e for e in os.listdir(lib) if not e.startswith("."))
+        used = subprocess.run(["du", "-sh", lib], capture_output=True, text=True).stdout.split()
+        print(f"  library holds    {used[0] if used else '?'} — {', '.join(top) or '(empty)'}")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="secure-share", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("send", help="share files that are already on the server")
+    s.add_argument("paths", nargs="+")
+    s.add_argument("--name")
+    s.add_argument("--expires", default="7-days")
+    s.add_argument("--password")
+    s.add_argument("--max-views", type=int)
+    s.add_argument("--desc")
+    s.set_defaults(fn=cmd_send)
+
+    s = sub.add_parser("inbox", help="create an upload link for someone else")
+    s.add_argument("--expires", default="7-days")
+    s.add_argument("--max-uses", type=int, default=1)
+    s.add_argument("--max-size", type=int, default=5_000_000_000)
+    s.set_defaults(fn=cmd_inbox)
+
+    s = sub.add_parser("list", help="list live shares")
+    s.set_defaults(fn=cmd_list)
+
+    s = sub.add_parser("rm", help="delete shares")
+    s.add_argument("ids", nargs="+")
+    s.set_defaults(fn=cmd_rm)
+
+    s = sub.add_parser("status", help="URLs, funnel state, storage")
+    s.set_defaults(fn=cmd_status)
+
+    args = p.parse_args()
+    try:
+        api = Api(load_env())
+        args.fn(api, args)
+    except RuntimeError as e:
+        die(str(e))
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the secure-share auto-heal watchdog every 2 minutes
+
+[Timer]
+# First check shortly after boot, then every 2 minutes.
+OnBootSec=3min
+OnUnitActiveSec=2min
+AccuracySec=15s
+Unit=secure-share-watchdog.service
+
+[Install]
+WantedBy=timers.target

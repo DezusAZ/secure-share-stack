@@ -1,0 +1,16 @@
+[Unit]
+Description=secure-share — isolated public file sharing stack
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+WorkingDirectory=@@SS_ROOT@@
+ExecStart=/usr/bin/docker compose -f @@SS_ROOT@@/docker-compose.yml up -d
+ExecStartPost=@@SS_ROOT@@/harden-network.sh
+ExecStop=/usr/bin/docker compose -f @@SS_ROOT@@/docker-compose.yml stop
+TimeoutStartSec=300
+
+[Install]
+WantedBy=multi-user.target

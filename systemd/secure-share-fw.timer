@@ -1,0 +1,10 @@
+[Unit]
+Description=Keep the secure-share network jail applied (docker wipes DOCKER-USER on restart)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

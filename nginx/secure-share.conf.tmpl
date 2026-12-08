@@ -1,0 +1,154 @@
+# secure-share nginx front door
+#
+#   :8080  PUBLIC  — exposed to the internet via Tailscale Funnel.
+#                    Share links + reverse-share uploads ONLY.
+#                    Login, sign-up, admin and user APIs are hard-denied here,
+#                    so a public visitor cannot even reach the login form.
+#   :8081  ADMIN   — full application, published on 127.0.0.1 only and fronted
+#                    by tailnet-only Tailscale Serve. This is where you log in.
+
+# The real client IP arrives in X-Forwarded-For from Tailscale Serve/Funnel,
+# via the docker gateway. Trust only those hops so rate limits key on the
+# actual visitor and not on the proxy.
+set_real_ip_from 10.210.50.0/24;
+set_real_ip_from 127.0.0.1;
+real_ip_header   X-Forwarded-For;
+real_ip_recursive on;
+
+limit_req_zone $binary_remote_addr zone=ss_auth:5m   rate=10r/m;   # login attempts
+limit_req_zone $binary_remote_addr zone=ss_api:10m   rate=20r/s;   # api in general
+limit_conn_zone $binary_remote_addr zone=ss_conn:10m;
+
+proxy_http_version 1.1;
+proxy_set_header Host              $host;
+proxy_set_header X-Real-IP         $remote_addr;
+proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+proxy_set_header X-Forwarded-Proto https;
+proxy_set_header X-Forwarded-Host  $host;
+proxy_set_header Upgrade           $http_upgrade;
+proxy_set_header Connection        "upgrade";
+
+# Uploads/downloads are large and slow: stream, never spool to disk.
+client_max_body_size        0;
+client_body_timeout         300s;
+proxy_request_buffering     off;
+proxy_buffering             off;
+proxy_max_temp_file_size    0;
+proxy_read_timeout          900s;
+proxy_send_timeout          900s;
+send_timeout                900s;
+
+server_tokens off;
+
+# ---------------------------------------------------------------- PUBLIC :8080
+server {
+    listen 8080;
+    server_name _;
+
+    add_header X-Content-Type-Options    "nosniff"        always;
+    add_header X-Frame-Options           "SAMEORIGIN"     always;
+    add_header Referrer-Policy           "no-referrer"    always;
+    add_header X-Robots-Tag              "noindex, nofollow, noarchive" always;
+    add_header Cross-Origin-Opener-Policy "same-origin"   always;
+
+    limit_conn ss_conn 20;
+
+    # --- hard denials: nothing here is reachable from the internet -----------
+    location ^~ /api/auth/            { return 404; }   # sign in / sign up / totp
+    location ^~ /api/users            { return 404; }   # user management + /me
+    location ^~ /api/configs/admin    { return 404; }   # instance configuration
+    location =  /api/shares/all       { return 404; }   # "list every share"
+    location =  /api/reverseShares    { return 404; }   # create reverse share
+    location ^~ /admin                { return 404; }   # admin UI pages
+    location ^~ /account              { return 404; }   # account UI pages
+    location ^~ /auth/                { return 404; }   # login/signup UI pages
+    location =  /                     { return 404; }   # no landing page in public
+
+
+    # --- the public library ---------------------------------------------
+    # A stable, bookmarkable page listing whatever is in the library. The page
+    # itself is static and lives outside the shared folder; nginx serves the
+    # directory listing as JSON and the files as plain bytes. No application,
+    # no database, no auth code in the path — only GET/HEAD on a read-only mount.
+    location = /library/__LIBRARY_TOKEN__ { return 301 /library/__LIBRARY_TOKEN__/; }
+
+    # JSON directory listings, read by the page.
+    location ^~ /library/__LIBRARY_TOKEN__/_ls/ {
+        alias /srv/library/;
+        # Hidden files are work-in-progress (a half-built archive, a checksum
+        # still being computed). Listings skip them; this makes them
+        # unfetchable even by exact name.
+        if ($uri ~ "/\.") { return 404; }
+        autoindex on;
+        autoindex_format json;
+        charset utf-8;
+        limit_conn ss_conn 8;
+    }
+
+    # The bytes. Range requests are served, so large downloads resume.
+    location ^~ /library/__LIBRARY_TOKEN__/_dl/ {
+        alias /srv/library/;
+        # Hidden files are work-in-progress (a half-built archive, a checksum
+        # still being computed). Listings skip them; this makes them
+        # unfetchable even by exact name.
+        if ($uri ~ "/\.") { return 404; }
+        limit_conn ss_conn 8;
+    }
+
+    # Plain-HTML directory listing. The browse page is JavaScript-rendered, which
+    # means wget/curl/download managers see no links and cannot mirror it. This
+    # path serves classic nginx autoindex HTML so `wget -r` works — the way to
+    # take the whole archive rather than clicking 306 files one at a time.
+    # Same token, same read-only mount: no additional exposure.
+    location ^~ /library/__LIBRARY_TOKEN__/_raw/ {
+        alias /srv/library/;
+        # Hidden files are work-in-progress (a half-built archive, a checksum
+        # still being computed). Listings skip them; this makes them
+        # unfetchable even by exact name.
+        if ($uri ~ "/\.") { return 404; }
+        autoindex on;
+        autoindex_exact_size off;
+        autoindex_localtime on;
+        charset utf-8;
+        limit_conn ss_conn 8;
+    }
+
+    # The browse page. Deep links are hash routes, so a single file covers all.
+    location ^~ /library/__LIBRARY_TOKEN__/ {
+        alias /srv/ui/;
+        index index.html;
+        charset utf-8;
+    }
+
+    # --- everything a recipient legitimately needs ---------------------------
+    location /api/ {
+        limit_req zone=ss_api burst=60 nodelay;
+        limit_req_status 429;
+        proxy_pass http://10.210.50.10:3000;
+    }
+
+    location / {
+        proxy_pass http://10.210.50.10:3000;
+    }
+}
+
+# ----------------------------------------------------------------- ADMIN :8081
+server {
+    listen 8081;
+    server_name _;
+
+    add_header X-Content-Type-Options "nosniff"     always;
+    add_header X-Frame-Options        "SAMEORIGIN"  always;
+    add_header Referrer-Policy        "no-referrer" always;
+
+    # Brute-force brake on the login endpoints even inside the tailnet.
+    location ^~ /api/auth/ {
+        limit_req zone=ss_auth burst=5 nodelay;
+        limit_req_status 429;
+        proxy_pass http://10.210.50.10:3000;
+    }
+
+    location / {
+        proxy_pass http://10.210.50.10:3000;
+    }
+}

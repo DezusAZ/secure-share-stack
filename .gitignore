@@ -1,0 +1,21 @@
+# secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# runtime / data
+logs/
+data/
+library/
+config/
+*.log
+*.pid
+__pycache__/
+*.pyc
+
+# archives built by make-archive.sh
+*.zip
+*.zip.sha256
+*.part

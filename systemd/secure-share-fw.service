@@ -1,0 +1,8 @@
+[Unit]
+Description=secure-share — keep the stack RUNNING and the network jail applied
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=@@SS_ROOT@@/keepalive.sh
